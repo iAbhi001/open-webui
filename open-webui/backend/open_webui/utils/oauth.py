@@ -374,6 +374,8 @@ async def get_oauth_client_info_with_dynamic_client_registration(
                                 await oauth_server_metadata_response.json()
                             )
                             oauth_server_metadata_url = url
+                            
+                            # MODIFIED: Prefer existing scope if already set (e.g. via config)
                             if (
                                 oauth_client_metadata.scope is None
                                 and oauth_server_metadata.scopes_supported is not None
@@ -456,6 +458,56 @@ async def get_oauth_client_info_with_dynamic_client_registration(
         raise Exception("Dynamic client registration failed")
     except Exception as e:
         log.error(f"Exception during dynamic client registration: {e}")
+        raise e
+
+
+async def get_oauth_client_info_with_static_credentials(
+    request,
+    client_id: str,
+    client_secret: str,
+    oauth_server_url: str,
+    scope: str = None,
+) -> OAuthClientInformationFull:
+    """
+    Fetch OAuth server metadata and return static client information.
+    """
+    try:
+        oauth_server_metadata = None
+        oauth_server_metadata_url = None
+
+        # Attempt to fetch OAuth server metadata to get endpoints & scopes
+        discovery_urls = await get_discovery_urls(oauth_server_url)
+        for url in discovery_urls:
+            async with aiohttp.ClientSession(trust_env=True) as session:
+                try:
+                    async with session.get(
+                        url, ssl=AIOHTTP_CLIENT_SESSION_SSL
+                    ) as oauth_server_metadata_response:
+                        if oauth_server_metadata_response.status == 200:
+                            oauth_server_metadata = OAuthMetadata.model_validate(
+                                await oauth_server_metadata_response.json()
+                            )
+                            oauth_server_metadata_url = url
+                            break
+                except Exception as e:
+                    log.debug(f"Discovery failed at {url}: {e}")
+                    continue
+
+        # MODIFIED Logic: Prefer admin-provided scope; fallback to metadata only if scope is None/Empty.
+        if not scope:
+            if oauth_server_metadata and oauth_server_metadata.scopes_supported:
+                scope = " ".join(oauth_server_metadata.scopes_supported)
+                log.info(f"Using metadata-discovered scopes: {scope}")
+
+        return OAuthClientInformationFull(
+            client_id=client_id,
+            client_secret=client_secret,
+            issuer=oauth_server_metadata_url,
+            scope=scope,
+            server_metadata=oauth_server_metadata,
+        )
+    except Exception as e:
+        log.error(f"Exception during static OAuth client info retrieval: {e}")
         raise e
 
 
@@ -871,15 +923,26 @@ class OAuthClientManager:
             if token:
                 try:
                     # Add timestamp for tracking
-                    token["issued_at"] = datetime.now().timestamp()
+                    current_ts = datetime.now().timestamp()
+                    token["issued_at"] = current_ts
 
-                    # Calculate expires_at if we have expires_in
-                    if "expires_in" in token and "expires_at" not in token:
-                        token["expires_at"] = (
-                            datetime.now().timestamp() + token["expires_in"]
-                        )
-
+                    # Robust Expiry Calculation
+                    if "expires_at" in token:
+                        # If the provider gives us a timestamp, ensure it's a float/int
+                        try:
+                            token["expires_at"] = float(token["expires_at"])
+                        except (TypeError, ValueError):
+                            token["expires_at"] = current_ts + 3600
+                    elif "expires_in" in token:
+                        # Standard RFC calculation
+                        token["expires_at"] = current_ts + float(token["expires_in"])
+                    else:
+                        # Fallback: Assume 1 hour to ensure the system checks for a refresh eventually
+                        token["expires_at"] = current_ts + 3600
+                        log.warning(f"OAuth provider omitted expiry info; defaulting to 1 hour.")
                     # Clean up any existing sessions for this user/client_id first
+
+                    
                     sessions = OAuthSessions.get_sessions_by_user_id(user_id)
                     for session in sessions:
                         if session.provider == client_id:
